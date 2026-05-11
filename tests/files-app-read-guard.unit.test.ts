@@ -3,7 +3,7 @@ import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest'
 const getAppByAppIdPgMock = vi.fn()
 const pgClientMock = {
   query: vi.fn(),
-})
+}
 const getPgClientMock = vi.fn(() => pgClientMock)
 const originalCaches = globalThis.caches
 
@@ -132,4 +132,30 @@ describe('files app-scoped read guard', () => {
     )
     expect(bucketPut).not.toHaveBeenCalled()
   })
-}
+  it('serves cached content for non-deleted bundle paths', async () => {
+    getAppByAppIdPgMock.mockResolvedValue({ app_id: 'test-app', owner_org: 'test-org' })
+    pgClientMock.query.mockResolvedValue({ rows: [] })
+
+    const bucketPut = vi.fn()
+    installCache('cached bundle bytes', 'application/zip')
+
+    const appGlobal = await createFilesApp()
+
+    const filePath = 'orgs/test-org/apps/test-app/1.0.0.zip'
+    const response = await appGlobal.fetch(
+      new Request(`http://localhost/read/attachments/${filePath}`),
+      {
+        ATTACHMENT_BUCKET: { put: bucketPut },
+      },
+      { waitUntil: () => { } } as any,
+    )
+
+    expect(response.status).toBe(200)
+    expect(await response.text()).toBe('cached bundle bytes')
+    expect(pgClientMock.query).toHaveBeenCalledWith(
+      expect.stringContaining('FROM public.app_versions'),
+      ['test-org', 'test-app', filePath],
+    )
+    expect(bucketPut).not.toHaveBeenCalled()
+  })
+})
