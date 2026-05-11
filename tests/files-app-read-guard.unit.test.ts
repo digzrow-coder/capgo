@@ -132,6 +132,33 @@ describe('files app-scoped read guard', () => {
     )
     expect(bucketPut).not.toHaveBeenCalled()
   })
+
+  it('returns 404 for soft-deleted manifest asset paths before serving cached content', async () => {
+    getAppByAppIdPgMock.mockResolvedValue({ app_id: 'test-app', owner_org: 'test-org' })
+    pgClientMock.query.mockResolvedValue({ rows: [{ id: 123 }] })
+
+    const bucketPut = vi.fn()
+    installCache('cached deleted manifest bytes', 'text/javascript')
+
+    const appGlobal = await createFilesApp()
+
+    const filePath = 'orgs/test-org/apps/test-app/assets/main.js'
+    const response = await appGlobal.fetch(
+      new Request(new URL(filePath, 'http://localhost/read/attachments/')),
+      {
+        ATTACHMENT_BUCKET: { put: bucketPut },
+      },
+      { waitUntil: () => { } } as any,
+    )
+
+    expect(response.status).toBe(404)
+    expect(pgClientMock.query).toHaveBeenCalledWith(
+      expect.stringContaining('FROM public.manifest'),
+      ['test-org', 'test-app', filePath],
+    )
+    expect(bucketPut).not.toHaveBeenCalled()
+  })
+
   it('serves cached content for non-deleted bundle paths', async () => {
     getAppByAppIdPgMock.mockResolvedValue({ app_id: 'test-app', owner_org: 'test-org' })
     pgClientMock.query.mockResolvedValue({ rows: [] })
