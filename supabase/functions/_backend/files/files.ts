@@ -317,6 +317,55 @@ async function saveBandwidthUsage(c: Context, fileSize: number | null | undefine
   }
 }
 
+async function assertReadableAppScopedAttachment(c: Context, fileId: unknown): Promise<void> {
+  const scopedPath = parseAppScopedAttachmentPath(fileId)
+  if (scopedPath?.kind === 'invalid_scoped') {
+    quickError(404, 'not_found', 'Not found')
+  }
+  if (!scopedPath) {
+    return
+  }
+
+  // Attachment reads must use the primary to avoid replica lag serving deleted-app files.
+  const pgClient = getPgClient(c, false)
+  const drizzleClient = getDrizzleClient(pgClient)
+
+  try {
+    const app = await getAppByAppIdPg(c, scopedPath.app_id, drizzleClient)
+    if (!app || app.owner_org !== scopedPath.owner_org) {
+      quickError(404, 'not_found', 'Not found')
+    }
+
+    const deletedBundlePath = await pgClient.query<{ id: number }>(
+      `
+        SELECT id
+        FROM public.app_versions
+        WHERE owner_org = $1
+          AND app_id = $2
+          AND deleted = true
+          AND (
+            r2_path = $3
+            OR EXISTS (
+              SELECT 1
+              FROM public.manifest m
+              WHERE m.app_version_id = public.app_versions.id
+                AND m.s3_path = $3
+            )
+          )
+        LIMIT 1
+      `,
+      [scopedPath.owner_org, scopedPath.app_id, fileId],
+    )
+
+    if (deletedBundlePath.rows.length > 0) {
+      quickError(404, 'not_found', 'Not found')
+    }
+  }
+  finally {
+    await closeClient(c, pgClient)
+  }
+}
+
 async function getSupabaseStorageResponse(c: Context, fileId: string): Promise<Response> {
   const { data: signedUrlData, error: signedUrlError } = await supabaseAdmin(c).storage.from('capgo').createSignedUrl(fileId, 60)
 
@@ -376,9 +425,9 @@ async function getSupabaseStorageResponse(c: Context, fileId: string): Promise<R
 
 async function getHandler(c: Context): Promise<Response> {
   const fileId = c.get('fileId')
-  // It is imperative that files are read without any database read to avoid bottlenecks and keep file downloads highly available, especially under heavy load.
-  // This was designed that way, and access to a file that is going to be deleted is not important compared to download availability.
-  // Do not add DB or R2 checks before serving the file; if the file is missing in R2, a 404 is expected.
+  await assertReadableAppScopedAttachment(c, fileId)
+  // Keep normal reads cache-first after the deletion guard. The guard must run
+  // before cache/R2 so stale deleted app-scoped attachments cannot be restored.
 
   cloudlog({ requestId: c.get('requestId'), message: 'getHandler files', fileId })
   if (getRuntimeKey() !== 'workerd') {

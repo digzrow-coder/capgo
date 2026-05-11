@@ -1,12 +1,11 @@
-import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
+import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest'
 
-const getAppByAppIdPgMock = vi.fn(async () => null)
-const getPgClientMock = vi.fn(() => ({}))
+const getAppByAppIdPgMock = vi.fn()
+const pgClientMock = {
+  query: vi.fn(),
+})
+const getPgClientMock = vi.fn(() => pgClientMock)
 const originalCaches = globalThis.caches
-const cachedBodiesByPath = new Map([
-  ['/read/attachments/orgs/test-org/apps/test-app/orphan.txt', 'cached orphan bytes'],
-  ['/read/attachments/orgs/test-org/apps/test-app/', 'cached malformed bytes'],
-])
 
 vi.mock('hono/adapter', async (importOriginal) => {
   const actual = await importOriginal<typeof import('hono/adapter')>()
@@ -44,34 +43,36 @@ async function createFilesApp() {
   return appGlobal
 }
 
-describe('files app-scoped cached reads', () => {
-  beforeAll(() => {
-    vi.clearAllMocks()
-    globalThis.caches = {
-      default: {
-        match: async (request: Request) => {
-          const pathname = new URL(request.url).pathname
-          const body = cachedBodiesByPath.get(pathname)
-          if (body == null)
-            return null
-
-          return new Response(body, {
-            headers: {
-              'content-type': 'text/plain',
-            },
-          })
+function installCache(body: string, contentType = 'text/plain') {
+  globalThis.caches = {
+    default: {
+      match: async () => new Response(body, {
+        headers: {
+          'content-type': contentType,
         },
-        put: async () => { },
-      },
-    } as any
+      }),
+      put: async () => { },
+    },
+  } as any
+}
+
+describe('files app-scoped read guard', () => {
+  beforeEach(() => {
+    vi.resetModules()
+    vi.clearAllMocks()
+    pgClientMock.query.mockResolvedValue({ rows: [] })
   })
 
   afterAll(() => {
     globalThis.caches = originalCaches
   })
 
-  it.concurrent('serves deleted app-scoped files from cache without a database lookup', async () => {
+  it('returns 404 for deleted app-scoped files before serving cached content', async () => {
+    getAppByAppIdPgMock.mockResolvedValue(null)
+
     const bucketPut = vi.fn()
+    installCache('cached orphan bytes')
+
     const appGlobal = await createFilesApp()
 
     const response = await appGlobal.fetch(
@@ -82,15 +83,15 @@ describe('files app-scoped cached reads', () => {
       { waitUntil: () => { } } as any,
     )
 
-    expect(response.status).toBe(200)
-    expect(await response.text()).toBe('cached orphan bytes')
+    expect(response.status).toBe(404)
     expect(bucketPut).not.toHaveBeenCalled()
-    expect(getPgClientMock).not.toHaveBeenCalled()
-    expect(getAppByAppIdPgMock).not.toHaveBeenCalled()
+    expect(getPgClientMock).toHaveBeenCalledWith(expect.anything(), false)
   })
 
-  it.concurrent('serves malformed app-scoped paths from cache without a database lookup', async () => {
+  it('returns 404 for malformed app-scoped paths before serving cached content', async () => {
     const bucketPut = vi.fn()
+    installCache('cached malformed bytes')
+
     const appGlobal = await createFilesApp()
 
     const response = await appGlobal.fetch(
@@ -101,11 +102,34 @@ describe('files app-scoped cached reads', () => {
       { waitUntil: () => { } } as any,
     )
 
-    expect(response.status).toBe(200)
-    expect(await response.text()).toBe('cached malformed bytes')
+    expect(response.status).toBe(404)
     expect(bucketPut).not.toHaveBeenCalled()
-    expect(getPgClientMock).not.toHaveBeenCalled()
     expect(getAppByAppIdPgMock).not.toHaveBeenCalled()
-    expect(getPgClientMock).not.toHaveBeenCalled()
   })
-})
+
+  it('returns 404 for soft-deleted bundle paths before serving cached content', async () => {
+    getAppByAppIdPgMock.mockResolvedValue({ app_id: 'test-app', owner_org: 'test-org' })
+    pgClientMock.query.mockResolvedValue({ rows: [{ id: 123 }] })
+
+    const bucketPut = vi.fn()
+    installCache('cached deleted bundle bytes', 'application/zip')
+
+    const appGlobal = await createFilesApp()
+
+    const filePath = 'orgs/test-org/apps/test-app/1.0.0.zip'
+    const response = await appGlobal.fetch(
+      new Request(`http://localhost/read/attachments/${filePath}`),
+      {
+        ATTACHMENT_BUCKET: { put: bucketPut },
+      },
+      { waitUntil: () => { } } as any,
+    )
+
+    expect(response.status).toBe(404)
+    expect(pgClientMock.query).toHaveBeenCalledWith(
+      expect.stringContaining('FROM public.app_versions'),
+      ['test-org', 'test-app', filePath],
+    )
+    expect(bucketPut).not.toHaveBeenCalled()
+  })
+}
