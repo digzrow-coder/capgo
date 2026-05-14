@@ -207,57 +207,61 @@ async function deleteManifest(c: Context, record: Database['public']['Tables']['
       .where(eq(manifest.app_version_id, record.id))
 
     if (manifestEntries && manifestEntries.length > 0) {
-      const manifestCount = manifestEntries.length
-
-      // Delete each file from S3
-      const promisesDeleteS3 = []
+      let deletedManifestRows = 0
+      let cleanupFailures = 0
       for (const entry of manifestEntries) {
         if (entry.s3_path) {
-          promisesDeleteS3.push(
-            // First delete the manifest row from database
-            supabaseAdmin(c)
-              .from('manifest')
-              .delete()
-              .eq('id', entry.id)
-              .then(({ error: deleteError }) => {
-                if (deleteError) {
-                  cloudlog({ requestId: c.get('requestId'), message: 'error deleting manifest row', id: entry.id, error: deleteError })
-                  return null // Signal to skip S3 cleanup
-                }
-                // After deleting, check if any other rows still reference this file
-                // This avoids race condition where concurrent deletes both skip S3 cleanup
-                return supabaseAdmin(c)
-                  .from('manifest')
-                  .select('id')
-                  .eq('file_hash', entry.file_hash)
-                  .eq('file_name', entry.file_name)
-                  .limit(1)
-                  .maybeSingle()
-              })
-              .then((v) => {
-                if (!v)
-                  return // Delete failed, skip S3 cleanup
-                if (v.error) {
-                  cloudlog({ requestId: c.get('requestId'), message: 'error checking manifest references', error: v.error })
-                  return // Don't delete S3 if we can't confirm no other references
-                }
-                if (v.data) {
-                  // Other versions still use this file, S3 cleanup not needed
-                  return
-                }
-                // No other versions use this file, delete from S3
-                cloudlog({ requestId: c.get('requestId'), message: 'deleted manifest file from S3', s3_path: entry.s3_path })
-                return s3.deleteObject(c, entry.s3_path)
-                  .then((deleted) => {
-                    if (!deleted) {
-                      throw simpleError('cannot_delete_manifest_s3', 'Cannot delete S3 object for deleted manifest file', { id: entry.id, s3_path: entry.s3_path })
-                    }
-                  })
-              }),
-          )
+          const referenceCheck = await supabaseAdmin(c)
+            .from('manifest')
+            .select('id')
+            .eq('file_hash', entry.file_hash)
+            .eq('file_name', entry.file_name)
+            .eq('s3_path', entry.s3_path)
+            .neq('id', entry.id)
+            .limit(1)
+            .maybeSingle()
+
+          if (referenceCheck.error) {
+            cleanupFailures += 1
+            cloudlog({ requestId: c.get('requestId'), message: 'error checking manifest references', error: referenceCheck.error })
+            continue
+          }
+
+          if (!referenceCheck.data) {
+            try {
+              const deleted = await s3.deleteObject(c, entry.s3_path)
+              if (!deleted) {
+                cleanupFailures += 1
+                cloudlog({ requestId: c.get('requestId'), message: 'cannot delete manifest file from S3', id: entry.id, s3_path: entry.s3_path })
+                continue
+              }
+              cloudlog({ requestId: c.get('requestId'), message: 'deleted manifest file from S3', s3_path: entry.s3_path })
+            }
+            catch (error) {
+              cleanupFailures += 1
+              cloudlog({ requestId: c.get('requestId'), message: 'cannot delete manifest file from S3', id: entry.id, s3_path: entry.s3_path, error })
+              continue
+            }
+          }
+
+          const { error: deleteError } = await supabaseAdmin(c)
+            .from('manifest')
+            .delete()
+            .eq('id', entry.id)
+
+          if (deleteError) {
+            cleanupFailures += 1
+            cloudlog({ requestId: c.get('requestId'), message: 'error deleting manifest row', id: entry.id, error: deleteError })
+            continue
+          }
+
+          deletedManifestRows += 1
         }
       }
-      await Promise.all(promisesDeleteS3)
+
+      if (cleanupFailures > 0) {
+        throw simpleError('cannot_delete_manifest_s3', 'Cannot delete S3 object for deleted manifest file', { id: record.id, failures: cleanupFailures })
+      }
 
       // After deleting manifest entries, update manifest_count and decrement manifest_bundle_count
       const updatePgClient = getPgClient(c, false)
@@ -268,7 +272,7 @@ async function deleteManifest(c: Context, record: Database['public']['Tables']['
         )
 
         // Only decrement if this version had manifests
-        if (manifestCount > 0) {
+        if (deletedManifestRows > 0) {
           await updatePgClient.query(
             `UPDATE apps
              SET manifest_bundle_count = GREATEST(manifest_bundle_count - 1, 0),
@@ -288,6 +292,7 @@ async function deleteManifest(c: Context, record: Database['public']['Tables']['
   }
   catch (error) {
     cloudlog({ requestId: c.get('requestId'), message: 'error deleting manifest entries', error })
+    throw error
   }
   finally {
     await closeClient(c, pgClient)

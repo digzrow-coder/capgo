@@ -9,12 +9,24 @@ const {
   deleteObject,
   getDrizzleClient,
   getPgClient,
+  manifestDeleteEq,
+  manifestEntries,
+  manifestReferenceMaybeSingle,
   supabaseAdmin,
 } = vi.hoisted(() => {
   const appVersionsMetaSelectEq = vi.fn()
   const appVersionsMetaSelect = vi.fn(() => ({ eq: appVersionsMetaSelectEq }))
   const appVersionsMetaUpdateEq = vi.fn()
   const appVersionsMetaUpdate = vi.fn(() => ({ eq: appVersionsMetaUpdateEq }))
+  const manifestDeleteEq = vi.fn()
+  const manifestDelete = vi.fn(() => ({ eq: manifestDeleteEq }))
+  const manifestReferenceMaybeSingle = vi.fn()
+  const manifestReferenceLimit = vi.fn(() => ({ maybeSingle: manifestReferenceMaybeSingle }))
+  const manifestReferenceNeq = vi.fn(() => ({ limit: manifestReferenceLimit }))
+  const manifestReferenceEqS3Path = vi.fn(() => ({ neq: manifestReferenceNeq }))
+  const manifestReferenceEqFileName = vi.fn(() => ({ eq: manifestReferenceEqS3Path }))
+  const manifestReferenceEqFileHash = vi.fn(() => ({ eq: manifestReferenceEqFileName }))
+  const manifestSelect = vi.fn(() => ({ eq: manifestReferenceEqFileHash }))
   const supabaseFrom = vi.fn((table: string) => {
     if (table === 'app_versions_meta') {
       return {
@@ -22,8 +34,15 @@ const {
         update: appVersionsMetaUpdate,
       }
     }
+    if (table === 'manifest') {
+      return {
+        delete: manifestDelete,
+        select: manifestSelect,
+      }
+    }
     return {}
   })
+  const manifestEntries: any[] = []
 
   return {
     appVersionsMetaSelectEq,
@@ -35,11 +54,14 @@ const {
     getDrizzleClient: vi.fn(() => ({
       select: vi.fn(() => ({
         from: vi.fn(() => ({
-          where: vi.fn(async () => []),
+          where: vi.fn(async () => manifestEntries),
         })),
       })),
     })),
     getPgClient: vi.fn(() => ({})),
+    manifestDeleteEq,
+    manifestEntries,
+    manifestReferenceMaybeSingle,
     supabaseAdmin: vi.fn(() => ({ from: supabaseFrom })),
     supabaseFrom,
   }
@@ -96,6 +118,9 @@ describe('on_version_update deleted version cleanup', () => {
   beforeEach(() => {
     vi.clearAllMocks()
     deleteObject.mockResolvedValue(true)
+    manifestEntries.length = 0
+    manifestDeleteEq.mockResolvedValue({ error: null })
+    manifestReferenceMaybeSingle.mockResolvedValue({ data: null, error: null })
     createStatsMeta.mockResolvedValue({ error: null })
     appVersionsMetaSelectEq.mockReturnValue({
       single: vi.fn(async () => ({ data: { size: 1234 }, error: null })),
@@ -128,5 +153,21 @@ describe('on_version_update deleted version cleanup', () => {
     await expect(deleteIt(createContext(), createVersion())).rejects.toThrow('Cannot delete S3 object for deleted version')
     expect(appVersionsMetaUpdate).not.toHaveBeenCalled()
     expect(createStatsMeta).not.toHaveBeenCalled()
+  })
+
+  it('keeps manifest rows retryable when manifest object deletion fails', async () => {
+    manifestEntries.push({
+      id: 987,
+      file_hash: 'delta-hash',
+      file_name: 'delta.js',
+      s3_path: 'orgs/org-1/apps/com.cleanup.test/delta.js',
+    })
+    deleteObject.mockImplementation(async (_context, path) => path !== 'orgs/org-1/apps/com.cleanup.test/delta.js')
+
+    await expect(deleteIt(createContext(), createVersion())).rejects.toThrow('Cannot delete S3 object for deleted manifest file')
+
+    expect(deleteObject).toHaveBeenCalledWith(expect.anything(), 'orgs/org-1/apps/com.cleanup.test/1.0.0.zip')
+    expect(deleteObject).toHaveBeenCalledWith(expect.anything(), 'orgs/org-1/apps/com.cleanup.test/delta.js')
+    expect(manifestDeleteEq).not.toHaveBeenCalled()
   })
 })
