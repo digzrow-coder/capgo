@@ -376,9 +376,9 @@ async function getSupabaseStorageResponse(c: Context, fileId: string): Promise<R
 
 async function getHandler(c: Context): Promise<Response> {
   const fileId = c.get('fileId')
-  // It is imperative that files are read without any database read to avoid bottlenecks and keep file downloads highly available, especially under heavy load.
-  // This was designed that way, and access to a file that is going to be deleted is not important compared to download availability.
-  // Do not add DB or R2 checks before serving the file; if the file is missing in R2, a 404 is expected.
+  // It is imperative that we read files without any Database READ to avoid any potential bottlenecks and ensure high performance and availability of file downloads, especially under heavy load.
+  // This has been designed that way, and access to files being deleted is less important than availability of file download, so we are not doing any check in DB or R2 before serving the file. If the file is missing in R2 it will be 404, and that is expected because we want to avoid any potential bottlenecks.
+  // File access security is not a matter here and will NEVER BE.
 
   cloudlog({ requestId: c.get('requestId'), message: 'getHandler files', fileId })
   if (getRuntimeKey() !== 'workerd') {

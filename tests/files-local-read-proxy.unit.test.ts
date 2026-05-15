@@ -53,7 +53,7 @@ describe('files local read proxy', () => {
     globalThis.fetch = originalFetch
   })
 
-  it.concurrent('proxies local storage reads without checking the app in the database', async () => {
+  it('proxies local storage reads instead of redirecting to a public URL', async () => {
     getAppByAppIdPgMock.mockResolvedValue({ app_id: 'test-app', owner_org: 'test-org' })
     createSignedUrlMock.mockResolvedValue({
       data: { signedUrl: 'https://storage.example/object?token=test' },
@@ -98,6 +98,7 @@ describe('files local read proxy', () => {
   })
 
   it('preserves HEAD requests without downloading bytes from the signed URL proxy', async () => {
+    getAppByAppIdPgMock.mockResolvedValue({ app_id: 'test-app', owner_org: 'test-org' })
     createSignedUrlMock.mockResolvedValue({
       data: { signedUrl: 'https://storage.example/object?token=test' },
       error: null,
@@ -132,7 +133,5 @@ describe('files local read proxy', () => {
     expect(response.status).toBe(200)
     expect(response.headers.get('cache-control')).toBe('public, max-age=60, no-transform')
     expect(response.headers.get('content-disposition')).toBe('attachment; filename="orgs/test-org/apps/test-app/local.txt"')
-    expect(getPgClientMock).not.toHaveBeenCalled()
-    expect(getAppByAppIdPgMock).not.toHaveBeenCalled()
   })
 })

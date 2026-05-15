@@ -192,7 +192,7 @@ describe('ready bundle upload immutability regression', () => {
   })
 })
 
-describe('attachment reads after app deletion', () => {
+describe('attachment availability after app deletion', () => {
   const scopeId = randomUUID().replaceAll('-', '')
   const orgId = randomUUID()
   const stripeCustomerId = `cus_files_delete_${scopeId}`
@@ -217,7 +217,7 @@ describe('attachment reads after app deletion', () => {
     await cleanupSeededOrg(appId, orgId, stripeCustomerId, [uploadKeyId, deleteKeyId])
   }, 60_000)
 
-  it.concurrent('continues serving cached uploaded attachments after the app is deleted', async () => {
+  it('keeps cached uploaded attachments readable after the app is deleted', async () => {
     await seedApp(appId, orgId, stripeCustomerId)
 
     const body = new TextEncoder().encode('delete-me-after-app-delete')

@@ -11,6 +11,7 @@ import { manifest } from '../utils/postgres_schema.ts'
 import { getPath, s3 } from '../utils/s3.ts'
 import { createStatsMeta } from '../utils/stats.ts'
 import { supabaseAdmin } from '../utils/supabase.ts'
+import { backgroundTask } from '../utils/utils.ts'
 
 /**
  * Resolves `owner_org` for an app version row.
@@ -214,50 +215,45 @@ async function deleteManifest(c: Context, record: Database['public']['Tables']['
       for (const entry of manifestEntries) {
         if (entry.s3_path) {
           promisesDeleteS3.push(
-            // First delete the manifest row from database
-            supabaseAdmin(c)
-              .from('manifest')
-              .delete()
-              .eq('id', entry.id)
-              .then(({ error: deleteError }) => {
-                if (deleteError) {
-                  cloudlog({ requestId: c.get('requestId'), message: 'error deleting manifest row', id: entry.id, error: deleteError })
-                  return null // Signal to skip S3 cleanup
-                }
-                // After deleting, check if any other rows still reference this file
-                // This avoids race condition where concurrent deletes both skip S3 cleanup
-                return supabaseAdmin(c)
+            (async () => {
+              try {
+                const v = await supabaseAdmin(c)
                   .from('manifest')
-                  .select('id')
-                  .eq('file_hash', entry.file_hash)
+                  .select('*', { count: 'exact', head: true })
                   .eq('file_name', entry.file_name)
-                  .limit(1)
-                  .maybeSingle()
-              })
-              .then((v) => {
-                if (!v)
-                  return // Delete failed, skip S3 cleanup
+                  .eq('file_hash', entry.file_hash)
+                  .eq('s3_path', entry.s3_path)
+                  .neq('id', entry.id)
+
                 if (v.error) {
                   cloudlog({ requestId: c.get('requestId'), message: 'error checking manifest references', error: v.error })
                   return // Don't delete S3 if we can't confirm no other references
                 }
-                if (v.data) {
-                  // Other versions still use this file, S3 cleanup not needed
-                  return
+                const count = v.count ?? 0
+                if (!count) {
+                  const deleted = await s3.deleteObject(c, entry.s3_path)
+                  if (!deleted) {
+                    cloudlog({ requestId: c.get('requestId'), message: 'error deleting manifest file from S3', s3_path: entry.s3_path })
+                    return // Keep the manifest row as durable retry state.
+                  }
+                  cloudlog({ requestId: c.get('requestId'), message: 'deleted manifest file from S3', s3_path: entry.s3_path })
                 }
-                // No other versions use this file, delete from S3
-                cloudlog({ requestId: c.get('requestId'), message: 'deleted manifest file from S3', s3_path: entry.s3_path })
-                return s3.deleteObject(c, entry.s3_path)
-                  .then((deleted) => {
-                    if (!deleted) {
-                      throw simpleError('cannot_delete_manifest_s3', 'Cannot delete S3 object for deleted manifest file', { id: entry.id, s3_path: entry.s3_path })
-                    }
-                  })
-              }),
+
+                const { error: deleteError } = await supabaseAdmin(c)
+                  .from('manifest')
+                  .delete()
+                  .eq('id', entry.id)
+                if (deleteError)
+                  cloudlog({ requestId: c.get('requestId'), message: 'error deleting manifest row', id: entry.id, error: deleteError })
+              }
+              catch (error) {
+                cloudlog({ requestId: c.get('requestId'), message: 'error cleaning manifest file', id: entry.id, error })
+              }
+            })(),
           )
         }
       }
-      await Promise.all(promisesDeleteS3)
+      await backgroundTask(c, Promise.all(promisesDeleteS3))
 
       // After deleting manifest entries, update manifest_count and decrement manifest_bundle_count
       const updatePgClient = getPgClient(c, false)
@@ -287,7 +283,7 @@ async function deleteManifest(c: Context, record: Database['public']['Tables']['
     }
   }
   catch (error) {
-    cloudlog({ requestId: c.get('requestId'), message: 'error deleting manifest entries', error })
+    cloudlog({ requestId: c.get('requestId'), message: 'error fetch manifest entries', error })
   }
   finally {
     await closeClient(c, pgClient)
@@ -296,6 +292,7 @@ async function deleteManifest(c: Context, record: Database['public']['Tables']['
 
 export async function deleteIt(c: Context, record: Database['public']['Tables']['app_versions']['Row']) {
   cloudlog({ requestId: c.get('requestId'), message: 'Delete', r2_path: record.r2_path })
+  let deferredError: (() => never) | null = null
 
   if (record.r2_path) {
     let deleted = false
@@ -304,40 +301,45 @@ export async function deleteIt(c: Context, record: Database['public']['Tables'][
     }
     catch (error) {
       cloudlog({ requestId: c.get('requestId'), message: 'Cannot delete s3 (v2)', error })
-      throw simpleError('cannot_delete_s3', 'Cannot delete S3 object for deleted version', { id: record.id, r2_path: record.r2_path }, error)
+      deferredError = () => simpleError('cannot_delete_s3', 'Cannot delete S3 object for deleted version', { id: record.id, r2_path: record.r2_path }, error)
     }
 
-    if (!deleted) {
-      throw simpleError('cannot_delete_s3', 'Cannot delete S3 object for deleted version', { id: record.id, r2_path: record.r2_path })
-    }
+    if (!deleted && !deferredError)
+      deferredError = () => simpleError('cannot_delete_s3', 'Cannot delete S3 object for deleted version', { id: record.id, r2_path: record.r2_path })
   }
   else {
     cloudlog({ requestId: c.get('requestId'), message: 'No r2 path for deleted version', id: record.id })
   }
 
-  const { data, error: dbError } = await supabaseAdmin(c)
-    .from('app_versions_meta')
-    .select()
-    .eq('id', record.id)
-    .single()
-  if (dbError || !data) {
-    cloudlog({ requestId: c.get('requestId'), message: 'Cannot find version meta', id: record.id })
-    return c.json(BRES)
-  }
-  const { error: errorCreateStatsMeta } = await createStatsMeta(c, record.app_id, record.id, -data.size)
-  if (errorCreateStatsMeta)
-    cloudlog({ requestId: c.get('requestId'), message: 'error createStatsMeta', error: errorCreateStatsMeta })
-  // set app_versions_meta versionSize = 0
-  const { error: errorUpdate } = await supabaseAdmin(c)
-    .from('app_versions_meta')
-    .update({ size: 0 })
-    .eq('id', record.id)
-  if (errorUpdate) {
-    cloudlog({ requestId: c.get('requestId'), message: 'error', error: errorUpdate })
-    throw simpleError('cannot_update_version_meta', 'Cannot update version metadata for deleted version', { id: record.id }, errorUpdate)
+  if (!deferredError) {
+    const { data, error: dbError } = await supabaseAdmin(c)
+      .from('app_versions_meta')
+      .select()
+      .eq('id', record.id)
+      .single()
+    if (dbError || !data) {
+      cloudlog({ requestId: c.get('requestId'), message: 'Cannot find version meta', id: record.id })
+    }
+    else {
+      const { error: errorCreateStatsMeta } = await createStatsMeta(c, record.app_id, record.id, -data.size)
+      if (errorCreateStatsMeta)
+        cloudlog({ requestId: c.get('requestId'), message: 'error createStatsMeta', error: errorCreateStatsMeta })
+      // set app_versions_meta versionSize = 0
+      const { error: errorUpdate } = await supabaseAdmin(c)
+        .from('app_versions_meta')
+        .update({ size: 0 })
+        .eq('id', record.id)
+      if (errorUpdate) {
+        cloudlog({ requestId: c.get('requestId'), message: 'error', error: errorUpdate })
+        deferredError ??= () => simpleError('cannot_update_version_meta', 'Cannot update version metadata for deleted version', { id: record.id }, errorUpdate)
+      }
+    }
   }
 
   await deleteManifest(c, record)
+
+  if (deferredError)
+    deferredError()
 
   return c.json(BRES)
 }

@@ -1,12 +1,7 @@
-import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
+import { beforeEach, describe, expect, it, vi } from 'vitest'
 
-const getAppByAppIdPgMock = vi.fn(async () => null)
+const getAppByAppIdPgMock = vi.fn()
 const getPgClientMock = vi.fn(() => ({}))
-const originalCaches = globalThis.caches
-const cachedBodiesByPath = new Map([
-  ['/read/attachments/orgs/test-org/apps/test-app/orphan.txt', 'cached orphan bytes'],
-  ['/read/attachments/orgs/test-org/apps/test-app/', 'cached malformed bytes'],
-])
 
 vi.mock('hono/adapter', async (importOriginal) => {
   const actual = await importOriginal<typeof import('hono/adapter')>()
@@ -33,46 +28,34 @@ vi.mock('../supabase/functions/_backend/utils/pg_files.ts', () => ({
   getUserIdFromApikey: vi.fn(),
 }))
 
-async function createFilesApp() {
-  const { app: files } = await import('../supabase/functions/_backend/files/files.ts')
-  const { createAllCatch, createHono } = await import('../supabase/functions/_backend/utils/hono.ts')
-  const { version } = await import('../supabase/functions/_backend/utils/version.ts')
-
-  const appGlobal = createHono('files', version)
-  appGlobal.route('/', files)
-  createAllCatch(appGlobal, 'files')
-  return appGlobal
-}
-
-describe('files app-scoped cached reads', () => {
-  beforeAll(() => {
+describe('files app-scoped read availability', () => {
+  beforeEach(() => {
+    vi.resetModules()
     vi.clearAllMocks()
+  })
+
+  it('serves cached app-scoped files without checking app deletion state', async () => {
+    getAppByAppIdPgMock.mockResolvedValue(null)
+
+    const bucketPut = vi.fn()
     globalThis.caches = {
       default: {
-        match: async (request: Request) => {
-          const pathname = new URL(request.url).pathname
-          const body = cachedBodiesByPath.get(pathname)
-          if (body == null)
-            return null
-
-          return new Response(body, {
-            headers: {
-              'content-type': 'text/plain',
-            },
-          })
-        },
+        match: async () => new Response('cached orphan bytes', {
+          headers: {
+            'content-type': 'text/plain',
+          },
+        }),
         put: async () => { },
       },
     } as any
-  })
 
-  afterAll(() => {
-    globalThis.caches = originalCaches
-  })
+    const { app: files } = await import('../supabase/functions/_backend/files/files.ts')
+    const { createAllCatch, createHono } = await import('../supabase/functions/_backend/utils/hono.ts')
+    const { version } = await import('../supabase/functions/_backend/utils/version.ts')
 
-  it.concurrent('serves deleted app-scoped files from cache without a database lookup', async () => {
-    const bucketPut = vi.fn()
-    const appGlobal = await createFilesApp()
+    const appGlobal = createHono('files', version)
+    appGlobal.route('/', files)
+    createAllCatch(appGlobal, 'files')
 
     const response = await appGlobal.fetch(
       new Request('http://localhost/read/attachments/orgs/test-org/apps/test-app/orphan.txt'),
@@ -89,9 +72,26 @@ describe('files app-scoped cached reads', () => {
     expect(getAppByAppIdPgMock).not.toHaveBeenCalled()
   })
 
-  it.concurrent('serves malformed app-scoped paths from cache without a database lookup', async () => {
+  it('serves cached malformed app-scoped paths without database reads', async () => {
     const bucketPut = vi.fn()
-    const appGlobal = await createFilesApp()
+    globalThis.caches = {
+      default: {
+        match: async () => new Response('cached malformed bytes', {
+          headers: {
+            'content-type': 'text/plain',
+          },
+        }),
+        put: async () => { },
+      },
+    } as any
+
+    const { app: files } = await import('../supabase/functions/_backend/files/files.ts')
+    const { createAllCatch, createHono } = await import('../supabase/functions/_backend/utils/hono.ts')
+    const { version } = await import('../supabase/functions/_backend/utils/version.ts')
+
+    const appGlobal = createHono('files', version)
+    appGlobal.route('/', files)
+    createAllCatch(appGlobal, 'files')
 
     const response = await appGlobal.fetch(
       new Request('http://localhost/read/attachments/orgs/test-org/apps/test-app/'),
@@ -104,7 +104,6 @@ describe('files app-scoped cached reads', () => {
     expect(response.status).toBe(200)
     expect(await response.text()).toBe('cached malformed bytes')
     expect(bucketPut).not.toHaveBeenCalled()
-    expect(getPgClientMock).not.toHaveBeenCalled()
     expect(getAppByAppIdPgMock).not.toHaveBeenCalled()
     expect(getPgClientMock).not.toHaveBeenCalled()
   })
