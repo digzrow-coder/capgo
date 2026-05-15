@@ -2,7 +2,10 @@ import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest'
 
 const createSignedUrlMock = vi.fn()
 const getAppByAppIdPgMock = vi.fn()
-const getPgClientMock = vi.fn(() => ({}))
+const pgClientMock = {
+  query: vi.fn(),
+}
+const getPgClientMock = vi.fn(() => pgClientMock)
 const storageFromMock = vi.fn(() => ({
   createSignedUrl: createSignedUrlMock,
 }))
@@ -46,6 +49,7 @@ describe('files local read proxy', () => {
   beforeEach(() => {
     vi.resetModules()
     vi.clearAllMocks()
+    pgClientMock.query.mockResolvedValue({ rows: [] })
     globalThis.fetch = originalFetch
   })
 
@@ -53,7 +57,7 @@ describe('files local read proxy', () => {
     globalThis.fetch = originalFetch
   })
 
-  it.concurrent('proxies local storage reads without checking the app in the database', async () => {
+  it('proxies local storage reads after checking the deleted attachment guard', async () => {
     getAppByAppIdPgMock.mockResolvedValue({ app_id: 'test-app', owner_org: 'test-org' })
     createSignedUrlMock.mockResolvedValue({
       data: { signedUrl: 'https://storage.example/object?token=test' },
@@ -91,13 +95,18 @@ describe('files local read proxy', () => {
     expect(await response.text()).toBe('proxied local bytes')
     expect(response.headers.get('cache-control')).toBe('public, max-age=60, no-transform')
     expect(response.headers.get('content-disposition')).toBe('attachment; filename="orgs/test-org/apps/test-app/local.txt"')
-    expect(getPgClientMock).not.toHaveBeenCalled()
-    expect(getAppByAppIdPgMock).not.toHaveBeenCalled()
+    expect(getPgClientMock).toHaveBeenCalledWith(expect.anything(), false)
+    expect(getAppByAppIdPgMock).toHaveBeenCalledWith(expect.anything(), 'test-app', expect.anything())
+    expect(pgClientMock.query).toHaveBeenCalledWith(
+      expect.stringContaining('FROM public.app_versions'),
+      ['test-org', 'test-app', 'orgs/test-org/apps/test-app/local.txt'],
+    )
     expect(storageFromMock).toHaveBeenCalledWith('capgo')
     expect(createSignedUrlMock).toHaveBeenCalledWith('orgs/test-org/apps/test-app/local.txt', 60)
   })
 
   it('preserves HEAD requests without downloading bytes from the signed URL proxy', async () => {
+    getAppByAppIdPgMock.mockResolvedValue({ app_id: 'test-app', owner_org: 'test-org' })
     createSignedUrlMock.mockResolvedValue({
       data: { signedUrl: 'https://storage.example/object?token=test' },
       error: null,
@@ -132,7 +141,7 @@ describe('files local read proxy', () => {
     expect(response.status).toBe(200)
     expect(response.headers.get('cache-control')).toBe('public, max-age=60, no-transform')
     expect(response.headers.get('content-disposition')).toBe('attachment; filename="orgs/test-org/apps/test-app/local.txt"')
-    expect(getPgClientMock).not.toHaveBeenCalled()
-    expect(getAppByAppIdPgMock).not.toHaveBeenCalled()
+    expect(getPgClientMock).toHaveBeenCalledWith(expect.anything(), false)
+    expect(getAppByAppIdPgMock).toHaveBeenCalledWith(expect.anything(), 'test-app', expect.anything())
   })
 })
