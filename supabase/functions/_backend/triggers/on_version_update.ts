@@ -208,6 +208,29 @@ async function deleteManifest(c: Context, record: Database['public']['Tables']['
 
     if (manifestEntries && manifestEntries.length > 0) {
       const manifestCount = manifestEntries.length
+      const ownerOrg = await resolveOwnerOrg(c, record)
+      if (ownerOrg) {
+        const tombstonePgClient = getPgClient(c, false)
+        try {
+          await tombstonePgClient.query(
+            `
+              INSERT INTO public.deleted_app_version_manifest_paths
+                (app_version_id, owner_org, app_id, s3_path)
+              SELECT $1, $2, $3, m.s3_path
+              FROM public.manifest m
+              WHERE m.app_version_id = $1
+              ON CONFLICT (app_version_id, s3_path) DO NOTHING
+            `,
+            [record.id, ownerOrg, record.app_id],
+          )
+        }
+        catch (error) {
+          cloudlog({ requestId: c.get('requestId'), message: 'error storing deleted manifest path tombstones', error, id: record.id })
+        }
+        finally {
+          await closeClient(c, tombstonePgClient)
+        }
+      }
 
       // Delete each file from S3
       const promisesDeleteS3 = []

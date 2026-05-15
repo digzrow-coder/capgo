@@ -351,6 +351,12 @@ async function assertReadableAppScopedAttachment(c: Context, fileId: unknown): P
               WHERE m.app_version_id = public.app_versions.id
                 AND m.s3_path = $3
             )
+            OR EXISTS (
+              SELECT 1
+              FROM public.deleted_app_version_manifest_paths dmp
+              WHERE dmp.app_version_id = public.app_versions.id
+                AND dmp.s3_path = $3
+            )
           )
         LIMIT 1
       `,

@@ -9,12 +9,24 @@ const {
   deleteObject,
   getDrizzleClient,
   getPgClient,
+  manifestDeleteEq,
+  manifestEntries,
+  manifestMaybeSingle,
+  pgClient,
   supabaseAdmin,
 } = vi.hoisted(() => {
   const appVersionsMetaSelectEq = vi.fn()
   const appVersionsMetaSelect = vi.fn(() => ({ eq: appVersionsMetaSelectEq }))
   const appVersionsMetaUpdateEq = vi.fn()
   const appVersionsMetaUpdate = vi.fn(() => ({ eq: appVersionsMetaUpdateEq }))
+  const manifestDeleteEq = vi.fn()
+  const manifestDelete = vi.fn(() => ({ eq: manifestDeleteEq }))
+  const manifestMaybeSingle = vi.fn()
+  const manifestLimit = vi.fn(() => ({ maybeSingle: manifestMaybeSingle }))
+  const manifestSelectEqFileName = vi.fn(() => ({ limit: manifestLimit }))
+  const manifestSelectEqFileHash = vi.fn(() => ({ eq: manifestSelectEqFileName }))
+  const manifestSelect = vi.fn(() => ({ eq: manifestSelectEqFileHash }))
+  const manifestEntries: Array<{ id: number, file_hash: string, file_name: string, s3_path: string }> = []
   const supabaseFrom = vi.fn((table: string) => {
     if (table === 'app_versions_meta') {
       return {
@@ -22,8 +34,17 @@ const {
         update: appVersionsMetaUpdate,
       }
     }
+    if (table === 'manifest') {
+      return {
+        delete: manifestDelete,
+        select: manifestSelect,
+      }
+    }
     return {}
   })
+  const pgClient = {
+    query: vi.fn(),
+  }
 
   return {
     appVersionsMetaSelectEq,
@@ -35,11 +56,15 @@ const {
     getDrizzleClient: vi.fn(() => ({
       select: vi.fn(() => ({
         from: vi.fn(() => ({
-          where: vi.fn(async () => []),
+          where: vi.fn(async () => manifestEntries),
         })),
       })),
     })),
-    getPgClient: vi.fn(() => ({})),
+    getPgClient: vi.fn(() => pgClient),
+    manifestDeleteEq,
+    manifestEntries,
+    manifestMaybeSingle,
+    pgClient,
     supabaseAdmin: vi.fn(() => ({ from: supabaseFrom })),
     supabaseFrom,
   }
@@ -101,6 +126,10 @@ describe('on_version_update deleted version cleanup', () => {
       single: vi.fn(async () => ({ data: { size: 1234 }, error: null })),
     })
     appVersionsMetaUpdateEq.mockResolvedValue({ error: null })
+    manifestEntries.length = 0
+    manifestDeleteEq.mockResolvedValue({ error: null })
+    manifestMaybeSingle.mockResolvedValue({ data: null, error: null })
+    pgClient.query.mockResolvedValue({ rows: [] })
   })
 
   it('deletes the bundle directly and clears stored size for soft-deleted versions', async () => {
@@ -128,5 +157,27 @@ describe('on_version_update deleted version cleanup', () => {
     await expect(deleteIt(createContext(), createVersion())).rejects.toThrow('Cannot delete S3 object for deleted version')
     expect(appVersionsMetaUpdate).not.toHaveBeenCalled()
     expect(createStatsMeta).not.toHaveBeenCalled()
+  })
+
+  it('stores deleted manifest path tombstones before removing manifest rows', async () => {
+    manifestEntries.push({
+      file_hash: 'hash-main',
+      file_name: 'main.js',
+      id: 456,
+      s3_path: 'orgs/org-1/apps/com.cleanup.test/assets/main.js',
+    })
+
+    const response = await deleteIt(createContext(), createVersion({
+      owner_org: 'org-1',
+      r2_path: null,
+    }))
+
+    expect(response.status).toBe(200)
+    expect(pgClient.query).toHaveBeenCalledWith(
+      expect.stringContaining('deleted_app_version_manifest_paths'),
+      [123, 'org-1', 'com.cleanup.test'],
+    )
+    expect(manifestDeleteEq).toHaveBeenCalledWith('id', 456)
+    expect(deleteObject).toHaveBeenCalledWith(expect.anything(), 'orgs/org-1/apps/com.cleanup.test/assets/main.js')
   })
 })

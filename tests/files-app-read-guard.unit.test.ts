@@ -160,6 +160,32 @@ describe('files app-scoped read guard', () => {
     expect(bucketPut).not.toHaveBeenCalled()
   })
 
+  it('checks deleted manifest path tombstones after manifest rows are cleaned up', async () => {
+    getAppByAppIdPgMock.mockResolvedValue({ app_id: 'test-app', owner_org: 'test-org' })
+    pgClientMock.query.mockResolvedValue({ rows: [{ id: 123 }] })
+
+    const bucketPut = vi.fn()
+    installCache('cached deleted delta bytes', 'application/octet-stream')
+
+    const appGlobal = await createFilesApp()
+
+    const filePath = 'orgs/test-org/apps/test-app/delta/asset.dat'
+    const response = await appGlobal.fetch(
+      new Request(new URL(filePath, 'http://localhost/read/attachments/')),
+      {
+        ATTACHMENT_BUCKET: { put: bucketPut },
+      },
+      { waitUntil: () => { } } as any,
+    )
+
+    expect(response.status).toBe(404)
+    expect(pgClientMock.query).toHaveBeenCalledWith(
+      expect.stringContaining('deleted_app_version_manifest_paths'),
+      ['test-org', 'test-app', filePath],
+    )
+    expect(bucketPut).not.toHaveBeenCalled()
+  })
+
   it('serves cached content for non-deleted bundle paths', async () => {
     getAppByAppIdPgMock.mockResolvedValue({ app_id: 'test-app', owner_org: 'test-org' })
     pgClientMock.query.mockResolvedValue({ rows: [] })
