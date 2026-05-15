@@ -143,6 +143,7 @@ await tAsync('scans both legacy and Xcode 16+ provisioning profile dirs', async 
 
     // Generate a fake DER cert and compute its SHA1
     const fakeDer = Buffer.from('hello-world-fake-cert')
+    // lgtm[js/weak-cryptographic-algorithm] SHA1 certificate fingerprints are required for Apple/Keychain compatibility.
     const expectedSha1 = createHash('sha1').update(fakeDer).digest('hex').toLowerCase()
     const fakeCertB64 = fakeDer.toString('base64')
 
@@ -243,8 +244,8 @@ t('parseHelperJson throws clearly when stdout is empty', () => {
   assert.throws(() => parseHelperJson('', 'helper segfaulted', 139), /no JSON output.*helper segfaulted/)
 })
 
-t('parseHelperJson throws clearly when stdout is unparseable', () => {
-  assert.throws(() => parseHelperJson('not json at all', '', 1), /unparseable JSON/)
+t('parseHelperJson throws clearly when stdout is unparsable', () => {
+  assert.throws(() => parseHelperJson('not json at all', '', 1), /unparsable JSON/)
 })
 
 t('parseHelperJson throws clearly when JSON is not an object', () => {

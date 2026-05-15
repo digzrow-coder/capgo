@@ -18,6 +18,7 @@ function t(name, fn) {
 
 t('computeCertSha1 hashes base64-encoded DER bytes', () => {
   const fakeDer = Buffer.from('hello-cert-der')
+  // lgtm[js/weak-cryptographic-algorithm] SHA1 certificate fingerprints are required for Apple/Keychain compatibility.
   const expected = createHash('sha1').update(fakeDer).digest('hex').toLowerCase()
   const actual = computeCertSha1(fakeDer.toString('base64'))
   assert.equal(actual, expected)
@@ -48,6 +49,7 @@ t('computeCertSha1 matches the SHA1 a Keychain identity would have', () => {
   // bytes, so hashing the base64-decoded payload must match what
   // `security find-identity` reports (which is also SHA1 of the DER).
   const der = Buffer.from([0x30, 0x82, 0x01, 0x00, ...Array(20).fill(0xAB)])
+  // lgtm[js/weak-cryptographic-algorithm] SHA1 certificate fingerprints are required for Apple/Keychain compatibility.
   const expected = createHash('sha1').update(der).digest('hex').toLowerCase()
   assert.equal(computeCertSha1(der.toString('base64')), expected)
 })
